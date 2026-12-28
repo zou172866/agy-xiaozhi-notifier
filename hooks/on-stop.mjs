@@ -12,6 +12,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isCliSurfacePayload,
+  isSubagentPayload,
+  normalizeHookPayload,
+} from './session-filter.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,12 +64,18 @@ export function loadPluginConfig(pluginRoot = PLUGIN_ROOT) {
   return { enabled: true };
 }
 
-export function classifyStopEvent(payload, config = {}) {
+export function classifyStopEvent(payload, config = {}, { env = process.env } = {}) {
   if (!payload || typeof payload !== 'object') {
     return { shouldNotify: false, kind: 'skip', reason: 'empty_payload' };
   }
   if (config.enabled === false) {
     return { shouldNotify: false, kind: 'skip', reason: 'disabled' };
+  }
+  if (config.ignoreCliSessions !== false && isCliSurfacePayload(payload).isCli) {
+    return { shouldNotify: false, kind: 'skip', reason: 'cli_surface' };
+  }
+  if (config.ignoreSubagents !== false && isSubagentPayload(payload, env).isSubagent) {
+    return { shouldNotify: false, kind: 'skip', reason: 'subagent_payload' };
   }
   // Only announce once all background tasks/subagents for this turn are completely idle.
   if (payload.fullyIdle === false) {
@@ -114,9 +125,9 @@ function sweepStaleStateFiles(stateDir, maxAgeMs = 10 * 60 * 1000) {
   }
 }
 
-export function dispatchStopPayload(payload, { pluginRoot = PLUGIN_ROOT, spawnFn = spawn } = {}) {
+export function dispatchStopPayload(payload, { pluginRoot = PLUGIN_ROOT, spawnFn = spawn, env = process.env } = {}) {
   const config = loadPluginConfig(pluginRoot);
-  const verdict = classifyStopEvent(payload, config);
+  const verdict = classifyStopEvent(payload, config, { env });
   if (!verdict.shouldNotify) {
     return { dispatched: false, ...verdict };
   }
@@ -125,6 +136,19 @@ export function dispatchStopPayload(payload, { pluginRoot = PLUGIN_ROOT, spawnFn
   fs.mkdirSync(stateDir, { recursive: true });
   sweepStaleStateFiles(stateDir);
 
+  let transcriptSnapshotSize = null;
+  const norm = normalizeHookPayload(payload);
+  if (norm.transcriptPath) {
+    try {
+      const st = fs.statSync(norm.transcriptPath);
+      if (st.isFile()) {
+        transcriptSnapshotSize = st.size;
+      }
+    } catch {
+      // ignore if transcript isn't materialized yet
+    }
+  }
+
   const jobId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const payloadFile = path.join(stateDir, `job_${jobId}.json`);
   const jobData = {
@@ -132,6 +156,7 @@ export function dispatchStopPayload(payload, { pluginRoot = PLUGIN_ROOT, spawnFn
     createdAt: Date.now(),
     kind: verdict.kind,
     terminationReason: verdict.reason,
+    transcriptSnapshotSize,
     payload,
   };
   fs.writeFileSync(payloadFile, JSON.stringify(jobData), 'utf8');

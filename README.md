@@ -53,7 +53,8 @@ node "$env:USERPROFILE\.gemini\config\plugins\agy-xiaozhi-notifier\hooks\speak-w
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 是否启用播报 |
-| `ignoreSubagents` | `true` | 通过 `conversation_summaries.db` 自动过滤子代理与 `run_workflow` Worker |
+| `ignoreSubagents` | `true` | 通过 payload/env、`conversation_summaries.db`（含 `non_top_level` / `spawner_conversation_id` / `conversation_parents`）与 transcript 三态校验自动过滤子代理、Swarm Worker 与 `run_workflow` Worker |
+| `ignoreCliSessions` | `true` | 默认静默全部 `antigravity-cli`（CLI / ACP 批处理）会话，仅播报桌面 App / IDE 主对话；如需播报手动 CLI 可设为 `false` |
 | `xiaozhiServerDir` | `""` | 本地 `xiaozhi-server` 目录（用于读取 `voices/raiden_mei/mei_emotions.json` 与 `secrets/pc_mcp_token.txt`；也可通过环境变量 `XIAOZHI_SERVER_DIR` 指定） |
 | `gsvBaseUrl` | `http://127.0.0.1:19880` | 本地 GPT-SoVITS API 地址 |
 | `pcMcpBaseUrl` | `http://127.0.0.1:18900` | 本地小智 PC 音频桥接地址 |

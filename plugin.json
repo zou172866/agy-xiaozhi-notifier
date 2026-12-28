@@ -1,8 +1,8 @@
 {
   "name": "agy-xiaozhi-notifier",
   "displayName": "小智·芽衣任务播报",
-  "version": "1.0.0",
-  "description": "监听 Google Antigravity 原生 Stop 生命周期钩子，自动过滤内部子代理/Workflow Worker，仅在主对话任务完成或异常停止时，通过本机 GPT-SoVITS 音色 + 小智 PC 音频桥接（含离线缓存与本地声卡兜底）主动开口语音播报。",
+  "version": "1.1.0",
+  "description": "监听 Google Antigravity 原生 Stop 生命周期钩子，自动过滤 CLI/ACP 批处理、内部子代理/Swarm/Workflow Worker 及系统自动恢复与保活轮，仅在主对话任务完成或异常停止时，通过本机 GPT-SoVITS 音色 + 小智 PC 音频桥接（含离线缓存与本地声卡兜底）主动开口语音播报。",
   "author": "zou172866",
   "homepage": "https://github.com/zou172866/agy-xiaozhi-notifier",
   "repository": "https://github.com/zou172866/agy-xiaozhi-notifier",

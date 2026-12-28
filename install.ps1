@@ -22,6 +22,7 @@ $copyFiles = @(
     "README.md",
     "LICENSE",
     "assets\logo.svg",
+    "hooks\session-filter.mjs",
     "hooks\on-stop.mjs",
     "hooks\speak-worker.mjs",
     "tests\test-notifier.mjs"
@@ -29,10 +30,11 @@ $copyFiles = @(
 
 foreach ($rel in $copyFiles) {
     $src = Join-Path $srcRoot $rel
-    $dst = Join-Path $dstRoot $rel
-    if (Test-Path $src) {
-        Copy-Item -Path $src -Destination $dst -Force
+    if (-not (Test-Path $src)) {
+        throw "Required plugin file missing: $src"
     }
+    $dst = Join-Path $dstRoot $rel
+    Copy-Item -Path $src -Destination $dst -Force
 }
 
 $cfgPath = Join-Path $dstRoot "config.json"

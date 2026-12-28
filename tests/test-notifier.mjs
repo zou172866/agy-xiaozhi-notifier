@@ -10,10 +10,16 @@ import {
   buildGsvTtsPayload,
   buildSpokenMessage,
   detectSubagentConversation,
+  evaluateSessionFilter,
   extractCleanTopic,
   handleNotificationJob,
   resolveMeiProfile,
+  resolveSummariesDbPath,
 } from '../hooks/speak-worker.mjs';
+import {
+  inspectTranscriptForSubagent,
+  parseTranscriptTurnSnapshot,
+} from '../hooks/session-filter.mjs';
 
 function makeSilentWav(durationSec = 0.05, sampleRate = 24000) {
   const numSamples = Math.max(1, Math.floor(durationSec * sampleRate));
@@ -341,5 +347,130 @@ test('handleNotificationJob skips subagents, throttles offline toasts, synthesiz
     assert.equal(fallbackPlayedBytes, wav.length);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('independent ignoreCliSessions & ignoreSubagents truth table + DB new columns + auto-turn silencing', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-notify-v1-filter-'));
+  try {
+    // 1. CLI path skipped by default at Stop hook entry; allowed when ignoreCliSessions=false
+    const cliPayload = {
+      conversationId: 'cli-1',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      transcript_path: 'C:\\Users\\Demo\\.gemini\\antigravity-cli\\brain\\cli-1\\.system_generated\\logs\\transcript.jsonl',
+    };
+    assert.equal(classifyStopEvent(cliPayload, { enabled: true }).reason, 'cli_surface');
+    assert.equal(classifyStopEvent(cliPayload, { enabled: true, ignoreCliSessions: false }).shouldNotify, true);
+
+    // 2. DB with non_top_level, spawner_conversation_id, app_data_dir and NO conversation_parents table
+    const dbRoot = path.join(tmpDir, '.gemini', 'antigravity-cli');
+    const dbPath = path.join(dbRoot, 'conversation_summaries.db');
+    fs.mkdirSync(path.join(dbRoot, 'Brain', 'cli-main'), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        agent_name TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        project_id TEXT NOT NULL DEFAULT '',
+        app_data_dir TEXT NOT NULL DEFAULT '',
+        non_top_level NUMERIC NOT NULL DEFAULT 0,
+        spawner_conversation_id TEXT NOT NULL DEFAULT ''
+      );
+      INSERT INTO conversation_summaries VALUES ('app-main', '', '', 0, '', 'proj-1', 'antigravity', 0, '');
+      INSERT INTO conversation_summaries VALUES ('app-nontop', '', '', 0, '', 'proj-1', 'antigravity', 1, '');
+      INSERT INTO conversation_summaries VALUES ('cli-main', '', '', 0, '', 'default-cli-project', 'antigravity-cli', 0, '');
+      INSERT INTO conversation_summaries VALUES ('cli-sub', '', '', 0, '', 'default-cli-project', 'antigravity-cli', 0, 'parent-1');
+    `);
+    db.close();
+
+    assert.equal(resolveSummariesDbPath({ artifactDirectoryPath: path.join(dbRoot, 'Brain', 'cli-main') }, {}), dbPath);
+
+    const cases = [
+      { cfg: { ignoreCliSessions: true, ignoreSubagents: true }, exp: { 'app-main': false, 'app-nontop': true, 'cli-main': true, 'cli-sub': true } },
+      { cfg: { ignoreCliSessions: true, ignoreSubagents: false }, exp: { 'app-main': false, 'app-nontop': false, 'cli-main': true, 'cli-sub': true } },
+      { cfg: { ignoreCliSessions: false, ignoreSubagents: true }, exp: { 'app-main': false, 'app-nontop': true, 'cli-main': false, 'cli-sub': true } },
+      { cfg: { ignoreCliSessions: false, ignoreSubagents: false }, exp: { 'app-main': false, 'app-nontop': false, 'cli-main': false, 'cli-sub': false } },
+    ];
+    for (const c of cases) {
+      const cfg = { ...c.cfg, conversationSummariesDbPath: dbPath };
+      for (const [id, expected] of Object.entries(c.exp)) {
+        const res = await evaluateSessionFilter({ conversationId: id }, cfg, { retryDelayMs: 0, env: {} });
+        assert.equal(res.shouldSkip, expected);
+      }
+    }
+
+    // 3. Three-state transcript inspection: SessionStart only & quoting <swarm_worker> are NOT subagents
+    const pStart = path.join(tmpDir, 'start.jsonl');
+    fs.writeFileSync(pStart, `${JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', content: 'SessionStart' })}\n`, 'utf8');
+    assert.equal(inspectTranscriptForSubagent(pStart).isSubagent, false);
+
+    const pMainQuote = path.join(tmpDir, 'quote.jsonl');
+    fs.writeFileSync(
+      pMainQuote,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '检查 <swarm_worker>' }),
+        JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: '[Message] timestamp=2026-12-28T08:00:00Z sender=worker-a content=正文包含 <swarm_worker>' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    assert.equal(inspectTranscriptForSubagent(pMainQuote).isSubagent, false);
+
+    // 4. Pure server_restart & keepalive turns are silenced with zero TTS/audio/toast side effects
+    const pluginRoot = path.join(tmpDir, 'plugin');
+    fs.mkdirSync(pluginRoot, { recursive: true });
+    fs.writeFileSync(path.join(pluginRoot, 'config.json'), JSON.stringify({ enabled: true }), 'utf8');
+
+    const pRestart = path.join(tmpDir, 'restart.jsonl');
+    fs.writeFileSync(
+      pRestart,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '旧问题' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '旧回答' }),
+        JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', content: '[Message] timestamp=2026-12-28T08:47:39Z sender=system content=[Notice] All your background tasks have been stopped due to server restart.' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: '恢复输出' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    let calls = 0;
+    const rRestart = await handleNotificationJob(
+      { kind: 'done', payload: { conversationId: 'conv-r', transcriptPath: pRestart } },
+      {
+        pluginRoot,
+        detectSubagentFn: async () => ({ isSubagent: false }),
+        fetchFn: async () => {
+          calls += 1;
+          throw new Error('must not call fetch');
+        },
+        playFallbackFn: async () => {
+          calls += 1;
+          return { ok: true };
+        },
+        toastFn: () => {
+          calls += 1;
+        },
+      }
+    );
+    assert.equal(rRestart.skipped, 'server_restart');
+    assert.equal(calls, 0);
+
+    // 5. Same-turn USER_INPUT + restart notice is NOT silenced
+    const pKeepMain = path.join(tmpDir, 'main_restart.jsonl');
+    fs.writeFileSync(
+      pKeepMain,
+      [
+        JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: '上轮' }),
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '继续' }),
+        JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', content: '[Message] timestamp=2026-12-28T08:47:39Z sender=system content=[Notice] All your background tasks have been stopped due to server restart.' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: '完成' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    assert.equal(parseTranscriptTurnSnapshot(pKeepMain).autoTurnReason, '');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -15,6 +15,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  evaluateSessionFilter,
+  inspectConversationDb,
+  inspectTranscriptForSubagent,
+  isCliSurfacePayload,
+  isSubagentPayload,
+  normalizeHookPayload,
+  parseTranscriptTurnSnapshot,
+  resolveSummariesDbPath,
+} from './session-filter.mjs';
+
+export { evaluateSessionFilter, resolveSummariesDbPath };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +35,7 @@ const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_CONFIG = {
   enabled: true,
   ignoreSubagents: true,
+  ignoreCliSessions: true,
   xiaozhiServerDir: '',
   gsvBaseUrl: 'http://127.0.0.1:19880',
   pcMcpBaseUrl: 'http://127.0.0.1:18900',
@@ -283,104 +296,40 @@ export async function acquireWorkerLock(
   return () => {};
 }
 
-export function resolveSummariesDbPath(payload = {}, config = {}) {
-  if (config.conversationSummariesDbPath) {
-    return String(config.conversationSummariesDbPath);
-  }
-  const tPath = String(payload?.transcriptPath || '').trim();
-  if (tPath) {
-    const norm = path.resolve(tPath);
-    const parts = norm.split(path.sep);
-    const brainIdx = parts.lastIndexOf('brain');
-    if (brainIdx > 0) {
-      const agRoot = parts.slice(0, brainIdx).join(path.sep);
-      const cand = path.join(agRoot, 'conversation_summaries.db');
-      if (fs.existsSync(cand)) {
-        return cand;
-      }
-    }
-  }
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
-}
-
 export async function detectSubagentConversation(
   convId,
   payload = {},
   config = DEFAULT_CONFIG,
-  { retryDelayMs = 120 } = {}
+  { retryDelayMs = 120, env = process.env, maxEndOffset = null } = {}
 ) {
-  if (!convId || config.ignoreSubagents === false) {
+  if (config?.ignoreSubagents === false) {
     return { isSubagent: false, reason: '' };
   }
 
-  const dbPath = resolveSummariesDbPath(payload, config);
-  if (!fs.existsSync(dbPath)) {
-    return { isSubagent: false, reason: 'db_missing' };
+  const mergedPayload = convId && !payload?.conversationId ? { ...payload, conversationId: convId } : payload;
+  const subPayload = isSubagentPayload(mergedPayload, env);
+  if (subPayload.isSubagent) {
+    return { isSubagent: true, reason: subPayload.reason };
   }
 
-  let DatabaseSync = null;
-  try {
-    ({ DatabaseSync } = await import('node:sqlite'));
-  } catch {
-    return { isSubagent: false, reason: 'sqlite_unavailable' };
-  }
-
-  const queryOnce = () => {
-    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
-    try {
-      const row = db
-        .prepare(
-          `SELECT cs.agent_name, cs.parent_conversation_id, cs.nesting_depth, cp.parent_id
-           FROM conversation_summaries cs
-           LEFT JOIN conversation_parents cp ON cp.conversation_id = cs.conversation_id
-           WHERE cs.conversation_id = ?`
-        )
-        .get(convId);
-      if (row) return row;
-      const parentRow = db
-        .prepare('SELECT parent_id FROM conversation_parents WHERE conversation_id = ?')
-        .get(convId);
-      if (parentRow && parentRow.parent_id) {
-        return {
-          agent_name: '',
-          parent_conversation_id: '',
-          nesting_depth: 1,
-          parent_id: parentRow.parent_id,
-        };
-      }
-      return null;
-    } finally {
-      db.close();
+  let dbStatus = 'no_conv_id';
+  if (convId) {
+    const dbRes = await inspectConversationDb(convId, mergedPayload, config, { retryDelayMs });
+    dbStatus = dbRes.status;
+    if (dbRes.isSubagent) {
+      return { isSubagent: true, reason: dbRes.subagentReason };
     }
-  };
+  }
 
-  let row = null;
-  try {
-    row = queryOnce();
-    if (!row && retryDelayMs > 0) {
-      await sleepMs(retryDelayMs);
-      row = queryOnce();
+  const norm = normalizeHookPayload(mergedPayload);
+  if (norm.transcriptPath) {
+    const txRes = inspectTranscriptForSubagent(norm.transcriptPath, { maxEndOffset });
+    if (txRes.isSubagent) {
+      return { isSubagent: true, reason: txRes.reason };
     }
-  } catch {
-    return { isSubagent: false, reason: 'db_error' };
   }
 
-  if (!row) {
-    return { isSubagent: false, reason: 'not_found' };
-  }
-
-  const agentName = String(row.agent_name || '').trim();
-  const parentConvId = String(row.parent_conversation_id || '').trim();
-  const depth = Number(row.nesting_depth || 0);
-  const cpParentId = String(row.parent_id || '').trim();
-
-  if (agentName || parentConvId || depth > 0 || cpParentId) {
-    return {
-      isSubagent: true,
-      reason: `agent=${agentName || '-'} parent=${(parentConvId || cpParentId || '-').slice(0, 8)} depth=${depth}`,
-    };
-  }
-  return { isSubagent: false, reason: 'main' };
+  return { isSubagent: false, reason: dbStatus };
 }
 
 export function extractCleanTopic(rawInput) {
@@ -836,8 +785,11 @@ export async function handleNotificationJob(
     fetchFn = fetch,
     playFallbackFn = playViaWindowsSoundPlayer,
     toastFn = showWindowsToastAsync,
-    detectSubagentFn = detectSubagentConversation,
+    detectSubagentFn = null,
+    evaluateSessionFn = null,
     skipDedupe = false,
+    skipSessionFilter = false,
+    env = process.env,
   } = {}
 ) {
   const config = loadConfig(pluginRoot);
@@ -847,12 +799,54 @@ export async function handleNotificationJob(
 
   const kind = String(job?.kind || 'done');
   const payload = job?.payload && typeof job.payload === 'object' ? job.payload : {};
-  const convId = String(payload.conversationId || '');
+  const norm = normalizeHookPayload(payload);
+  const convId = norm.conversationId;
+  const snapshotSize =
+    typeof job?.transcriptSnapshotSize === 'number' && Number.isFinite(job.transcriptSnapshotSize)
+      ? job.transcriptSnapshotSize
+      : null;
 
-  const subCheck = await detectSubagentFn(convId, payload, config);
-  if (subCheck?.isSubagent) {
-    appendLog(pluginRoot, 'INFO', `Skipped subagent/worker Stop conv=${convId} (${subCheck.reason})`);
-    return { ok: true, skipped: 'subagent', reason: subCheck.reason };
+  if (!skipSessionFilter) {
+    if (typeof evaluateSessionFn === 'function') {
+      const filterRes = await evaluateSessionFn(payload, config, { env, maxEndOffset: snapshotSize });
+      if (filterRes?.shouldSkip) {
+        const skipKind = filterRes.skipKind || 'subagent';
+        appendLog(pluginRoot, 'INFO', `Skipped ${skipKind} Stop conv=${convId} (${filterRes.reason || ''})`);
+        return { ok: true, skipped: skipKind, reason: filterRes.reason || '' };
+      }
+    } else if (typeof detectSubagentFn === 'function') {
+      if (config.ignoreCliSessions !== false) {
+        const cliCheck = isCliSurfacePayload(payload);
+        if (cliCheck.isCli) {
+          appendLog(pluginRoot, 'INFO', `Skipped cli_session Stop conv=${convId} (${cliCheck.reason})`);
+          return { ok: true, skipped: 'cli_session', reason: cliCheck.reason };
+        }
+      }
+      const subCheck = await detectSubagentFn(convId, payload, config);
+      if (subCheck?.isSubagent) {
+        appendLog(pluginRoot, 'INFO', `Skipped subagent/worker Stop conv=${convId} (${subCheck.reason})`);
+        return { ok: true, skipped: 'subagent', reason: subCheck.reason };
+      }
+    } else {
+      const filterRes = await evaluateSessionFilter(payload, config, { env, maxEndOffset: snapshotSize });
+      if (filterRes?.shouldSkip) {
+        const skipKind = filterRes.skipKind || 'subagent';
+        appendLog(pluginRoot, 'INFO', `Skipped ${skipKind} Stop conv=${convId} (${filterRes.reason || ''})`);
+        return { ok: true, skipped: skipKind, reason: filterRes.reason || '' };
+      }
+    }
+  }
+
+  if (norm.transcriptPath) {
+    const turnSnap = parseTranscriptTurnSnapshot(norm.transcriptPath, {
+      stopTsMs: typeof job?.createdAt === 'number' && job.createdAt > 0 ? job.createdAt : Date.now(),
+      maxEndOffset: snapshotSize,
+      assistantReplyOverride: typeof payload.assistantReply === 'string' ? payload.assistantReply : '',
+    });
+    if (turnSnap.autoTurnReason) {
+      appendLog(pluginRoot, 'INFO', `Skipped system auto-turn Stop conv=${convId} kind=${kind} reason=${turnSnap.autoTurnReason}`);
+      return { ok: true, skipped: turnSnap.autoTurnReason, reason: turnSnap.autoTurnReason };
+    }
   }
 
   const releaseLock = await acquireWorkerLock(pluginRoot);
@@ -964,7 +958,7 @@ async function main() {
       {
         pluginRoot,
         skipDedupe: true,
-        detectSubagentFn: async () => ({ isSubagent: false, reason: 'manual_test' }),
+        skipSessionFilter: true,
       }
     );
     process.stdout.write(`${JSON.stringify(res)}\n`);

@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "ignoreSubagents": true,
+  "ignoreCliSessions": true,
   "xiaozhiServerDir": "C:/path/to/xiaozhi-server",
   "gsvBaseUrl": "http://127.0.0.1:19880",
   "pcMcpBaseUrl": "http://127.0.0.1:18900",

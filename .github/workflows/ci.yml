@@ -25,12 +25,25 @@ jobs:
 
       - name: Syntax check & manifest validation
         run: |
+          node --check hooks/session-filter.mjs
           node --check hooks/on-stop.mjs
           node --check hooks/speak-worker.mjs
           node -e "const fs=require('fs'); for (const f of ['plugin.json','hooks.json','config.example.json']) { JSON.parse(fs.readFileSync(f,'utf8')); } console.log('JSON_OK')"
 
       - name: Run unit tests
         run: node --no-warnings --test tests/test-notifier.mjs
+
+      - name: Verify install.ps1 output (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmpHome = Join-Path $env:RUNNER_TEMP "agy-install-smoke"
+          New-Item -ItemType Directory -Path $tmpHome -Force | Out-Null
+          $env:USERPROFILE = $tmpHome
+          .\install.ps1 -PluginDirName "agy-xiaozhi-notifier-ci"
+          $installedRoot = Join-Path $tmpHome ".gemini\config\plugins\agy-xiaozhi-notifier-ci"
+          $out = '{"conversationId":"ci-installed","terminationReason":"USER_CANCELED","fullyIdle":true}' | node (Join-Path $installedRoot "hooks\on-stop.mjs")
+          if ($out.Trim() -ne '{"decision":"allow"}') { throw "Unexpected hook output: $out" }
 
       - name: CLI Stop hook dry-run
         shell: bash
